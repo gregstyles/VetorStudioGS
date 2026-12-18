@@ -110,6 +110,10 @@ input[type=text], select, textarea { border: 1px solid var(--line); border-radiu
 .sbtn { border: 1px solid var(--line); background: var(--raised); border-radius: 6px; padding: 5px 4px; font-size: 12px; line-height: 1.25; text-align: center; }
 .sbtn:hover { border-color: var(--muted); }
 .sbtn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.swrow { display: grid; grid-template-columns: auto 34px 1fr auto; gap: 6px; align-items: center; padding: 3px 0; font-size: 12px; }
+.swrow input[type=color] { width: 34px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; }
+.swrow.off span, .swrow.merged span { opacity: .45; text-decoration: line-through; }
+.swrow select { font-size: 11px; max-width: 130px; }
 .qbadge { display: flex; gap: 8px; align-items: flex-start; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--raised); font-size: 12px; line-height: 1.4; }
 .qbadge > i { flex: none; width: 10px; height: 10px; border-radius: 50%; margin-top: 3px; background: #2e9d5b; }
 .qbadge.ok > i { background: #e0a100; }
@@ -3746,6 +3750,226 @@ function autoThreshold(src) {
   }
   return Math.min(245, Math.max(10, th + 1));
 }
+/* ---------- multicolour trace ---------- */
+// The picture is reduced to a few colours (k-means in Lab colour, which matches how people see colour), the soft
+// edges between colours are given to the colours on each side (no "halo" colour), specks are merged into their
+// neighbours, then each colour is traced with the smooth tracer. Stacked: each colour also covers the colours on top
+// of it (layered vinyl, layer art). Side by side: each colour is only its own area; neighbours share the same edge.
+const SRGB_LIN = Array.from({ length: 256 }, (_, c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); });
+function labOf(r, g, b) {
+  const R = SRGB_LIN[r], G = SRGB_LIN[g], B = SRGB_LIN[b];
+  const F = t => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+  const x = F((R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047), y = F(R * 0.2126 + G * 0.7152 + B * 0.0722), z = F((R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+const COLOUR_NAMES = [['black', '#000000'], ['dark grey', '#404040'], ['grey', '#808080'], ['light grey', '#c8c8c8'], ['white', '#ffffff'], ['cream', '#fff5d0'],
+  ['red', '#d42020'], ['dark red', '#7a0c0c'], ['pink', '#ff8fb1'], ['peach', '#f5c6a0'], ['orange', '#ff8800'], ['brown', '#8b5a2b'], ['tan', '#d2b48c'],
+  ['yellow', '#ffd700'], ['light green', '#90e090'], ['green', '#2e9e3e'], ['dark green', '#0b5d1e'], ['teal', '#008080'], ['light blue', '#87cefa'],
+  ['blue', '#1f5fd6'], ['navy', '#0a1f5c'], ['purple', '#7b3fa0'], ['lavender', '#c3a6e0']].map(([n, h]) => { const c = parseInt(h.slice(1), 16); return { n, lab: labOf(c >> 16, (c >> 8) & 255, c & 255) }; });
+const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+const nameOfLab = lab => COLOUR_NAMES.reduce((best, c) => d2(c.lab, lab) < d2(best.lab, lab) ? c : best).n;
+const hex2 = v => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, '0');
+
+// Picks `n` colours and labels every pixel. Returns null for a protected picture.
+function colourAnalyse(r, n) {
+  const src = rasterPixels(r, 900);
+  if (!src) return null;
+  const w = src.width, h = src.height, N = w * h, S = src.data;
+  const checker = detectChecker(S, w, h);
+  let R = new Float32Array(N), G = new Float32Array(N), B = new Float32Array(N);
+  const solid = new Uint8Array(N);
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    R[i] = S[j]; G[i] = S[j + 1]; B[i] = S[j + 2];
+    const sat = Math.max(S[j], S[j + 1], S[j + 2]) - Math.min(S[j], S[j + 1], S[j + 2]);
+    solid[i] = S[j + 3] >= 128 && !(checker && sat <= 20 && lumOf(S, j) >= checker.low - 12) ? 1 : 0;
+  }
+  // JPEG noise and small-picture fuzz: a median keeps edges sharp but removes speckle
+  const jpeg = typeof r.source === 'string' && /^data:image\/jpe?g/.test(r.source);
+  if (jpeg || picQuality(r).level !== 'good') { R = median3(R, w, h); G = median3(G, w, h); B = median3(B, w, h); }
+  const lab = new Float32Array(3 * N);
+  for (let i = 0; i < N; i++) { const c = labOf(R[i] | 0, G[i] | 0, B[i] | 0); lab[3 * i] = c[0]; lab[3 * i + 1] = c[1]; lab[3 * i + 2] = c[2]; }
+  const px = i => [lab[3 * i], lab[3 * i + 1], lab[3 * i + 2]];
+  // flat pixels (not on an edge) choose the colours, so the blend along edges cannot become a colour of its own
+  const flat = new Uint8Array(N);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x; if (!solid[i]) continue;
+    let m = 0; const p = px(i);
+    for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) if (j >= 0 && solid[j]) m = Math.max(m, d2(p, px(j)));
+    flat[i] = m < 100 ? 1 : 0; // under 10 ΔE from every neighbour
+  }
+  let pool = []; for (let i = 0; i < N; i++) if (flat[i]) pool.push(i);
+  if (pool.length < 50) { pool = []; for (let i = 0; i < N; i++) if (solid[i]) pool.push(i); }
+  if (!pool.length) return null;
+  const step = Math.max(1, Math.floor(pool.length / 30000)), sample = [];
+  for (let k = 0; k < pool.length; k += step) sample.push(px(pool[k]));
+  // k-means++ start (fixed seed, so the same picture always gives the same colours), then k-means
+  let seed = 12345; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  // Look for a few more colours than asked, then join the closest pairs: noise splits a big colour in two long
+  // before a small real colour (a cream belly next to white) gets its own group
+  const want = n + 3;
+  const centres = [sample[Math.floor(rnd() * sample.length)].slice()];
+  const best = new Float64Array(sample.length).fill(Infinity);
+  while (centres.length < want) {
+    let sum = 0;
+    sample.forEach((s, k) => { best[k] = Math.min(best[k], d2(s, centres[centres.length - 1])); sum += best[k]; });
+    if (sum < 1e-6) break; // fewer real colours than asked for
+    let t = rnd() * sum, k = 0;
+    for (; k < sample.length - 1; k++) { t -= best[k]; if (t <= 0) break; }
+    centres.push(sample[k].slice());
+  }
+  const nearest = p => { let bi = 0, bd = Infinity; for (let c = 0; c < centres.length; c++) { const dd = d2(p, centres[c]); if (dd < bd) { bd = dd; bi = c; } } return bi; };
+  for (let it = 0; it < 20; it++) {
+    const acc = centres.map(() => [0, 0, 0, 0]);
+    sample.forEach(s => { const a = acc[nearest(s)]; a[0] += s[0]; a[1] += s[1]; a[2] += s[2]; a[3]++; });
+    let moved = 0;
+    acc.forEach((a, c) => { if (!a[3]) return; const nc = [a[0] / a[3], a[1] / a[3], a[2] / a[3]]; moved = Math.max(moved, d2(nc, centres[c])); centres[c] = nc; });
+    if (moved < 0.05) break;
+  }
+  // join the closest pair (weighted by size) until there are n colours; colours closer than 7 ΔE always join
+  const sizes = centres.map(() => 0); sample.forEach(s => { sizes[nearest(s)]++; });
+  for (let c = centres.length - 1; c >= 0; c--) if (!sizes[c]) { centres.splice(c, 1); sizes.splice(c, 1); }
+  for (;;) {
+    let bi = -1, bj = -1, bd = Infinity;
+    for (let a = 0; a < centres.length; a++) for (let b = a + 1; b < centres.length; b++) { const dd = d2(centres[a], centres[b]); if (dd < bd) { bd = dd; bi = a; bj = b; } }
+    if (bi < 0 || (centres.length <= n && bd >= 49)) break;
+    const na = sizes[bi], nb = sizes[bj], t = na + nb || 1;
+    centres[bi] = centres[bi].map((v, k) => (v * na + centres[bj][k] * nb) / t); sizes[bi] = t;
+    centres.splice(bj, 1); sizes.splice(bj, 1);
+  }
+  const K = centres.length, label = new Int16Array(N).fill(-1);
+  for (let i = 0; i < N; i++) if (solid[i]) label[i] = nearest(px(i));
+  // Halo fix: an edge pixel whose colour is a blend of two other colours next to it (grey between black and white,
+  // brown between black and orange) goes to the nearer of those two. Thin lines keep their own colour.
+  const fixed = label.slice();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, own = label[i];
+    if (own < 0 || flat[i]) continue;
+    const near = new Set(); let ownFlat = false;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      const j = yy * w + xx, l = label[j]; if (l < 0) continue;
+      if (l === own) { if (flat[j]) ownFlat = true; } else near.add(l);
+    }
+    if (ownFlat || near.size < 2) continue;
+    const p = px(i), L = [...near]; let pick = -1, pd = 64; // within 8 ΔE of the blend line
+    for (let a = 0; a < L.length; a++) for (let b = a + 1; b < L.length; b++) {
+      const A = centres[L[a]], Bc = centres[L[b]], AB = [Bc[0] - A[0], Bc[1] - A[1], Bc[2] - A[2]], len = AB[0] ** 2 + AB[1] ** 2 + AB[2] ** 2;
+      if (len < 1) continue;
+      const t = Math.max(0, Math.min(1, ((p[0] - A[0]) * AB[0] + (p[1] - A[1]) * AB[1] + (p[2] - A[2]) * AB[2]) / len));
+      const dd = d2(p, [A[0] + t * AB[0], A[1] + t * AB[1], A[2] + t * AB[2]]);
+      if (dd < pd && dd < d2(p, centres[own])) { pd = dd; pick = t < 0.5 ? L[a] : L[b]; }
+    }
+    if (pick >= 0) fixed[i] = pick;
+  }
+  // the colour of each group, as the average of its own pixels (truer than converting back from Lab)
+  const acc = Array.from({ length: K }, () => [0, 0, 0, 0]);
+  for (let i = 0; i < N; i++) { const l = fixed[i]; if (l < 0) continue; const a = acc[l]; a[0] += R[i]; a[1] += G[i]; a[2] += B[i]; a[3]++; }
+  // biggest colour first: it goes at the bottom of a stack
+  const order = acc.map((a, c) => c).filter(c => acc[c][3] > 0).sort((a, b) => acc[b][3] - acc[a][3]);
+  const remap = new Int16Array(K).fill(-1); order.forEach((c, k) => { remap[c] = k; });
+  for (let i = 0; i < N; i++) if (fixed[i] >= 0) fixed[i] = remap[fixed[i]];
+  const total = order.reduce((s, c) => s + acc[c][3], 0);
+  const palette = order.map(c => { const a = acc[c]; return { hex: '#' + hex2(a[0] / a[3]) + hex2(a[1] / a[3]) + hex2(a[2] / a[3]), lab: centres[c], name: nameOfLab(centres[c]), share: a[3] / total }; });
+  // the background: the colour that fills most of the picture's border (if the border is not see-through)
+  const cnt = new Array(palette.length).fill(0); let border = 0, clear = 0;
+  const edge = i => { border++; if (fixed[i] < 0) clear++; else cnt[fixed[i]]++; };
+  for (let x = 0; x < w; x++) { edge(x); edge((h - 1) * w + x); }
+  for (let y = 1; y < h - 1; y++) { edge(y * w); edge(y * w + w - 1); }
+  const top = cnt.indexOf(Math.max(...cnt));
+  const bg = clear < border * 0.5 && cnt[top] > border * 0.5 ? top : -1;
+  return { w, h, labels: fixed, palette, bg, checker: !!checker, ppm: w / r.bounds.width };
+}
+// Labels after the student's merges, with specks merged into the colour around them. -1 = see-through.
+function colourLabels(an, merge, speck) {
+  const { w, h } = an, N = w * h, lab = new Int16Array(N);
+  const to = c => { let k = c, guard = 0; while (merge[k] != null && merge[k] !== k && guard++ < 20) k = merge[k]; return k; };
+  for (let i = 0; i < N; i++) lab[i] = an.labels[i] < 0 ? -1 : to(an.labels[i]);
+  const minArea = Math.max(12, (speck * 0.06 * an.ppm) ** 2);
+  const seen = new Uint8Array(N), buf = new Int32Array(N);
+  for (let s = 0; s < N; s++) {
+    if (seen[s] || lab[s] < 0) continue;
+    const l = lab[s]; let n = 0; buf[n++] = s; seen[s] = 1;
+    for (let k = 0; k < n; k++) {
+      const i = buf[k], x = i % w;
+      if (x > 0 && !seen[i - 1] && lab[i - 1] === l) { seen[i - 1] = 1; buf[n++] = i - 1; }
+      if (x < w - 1 && !seen[i + 1] && lab[i + 1] === l) { seen[i + 1] = 1; buf[n++] = i + 1; }
+      if (i >= w && !seen[i - w] && lab[i - w] === l) { seen[i - w] = 1; buf[n++] = i - w; }
+      if (i < N - w && !seen[i + w] && lab[i + w] === l) { seen[i + w] = 1; buf[n++] = i + w; }
+    }
+    if (n >= minArea) continue;
+    const votes = new Map();
+    for (let k = 0; k < n; k++) {
+      const i = buf[k], x = i % w;
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i >= w ? i - w : -1, i < N - w ? i + w : -1]) if (j >= 0 && lab[j] !== l && lab[j] >= 0) votes.set(lab[j], (votes.get(lab[j]) || 0) + 1);
+    }
+    if (!votes.size) continue;
+    const into = [...votes].sort((a, b) => b[1] - a[1])[0][0];
+    for (let k = 0; k < n; k++) lab[buf[k]] = into;
+  }
+  return lab;
+}
+// Which colours make shapes, bottom first: not merged into another and not switched off
+const activeColours = (an, ed) => an.palette.map((p, c) => c).filter(c => (ed.merge[c] == null || ed.merge[c] === c) && !ed.off.has(c));
+// Traces the colours. Returns [{ shape, colour, name }] bottom first.
+function traceColourShapes(r, o, an, ed) {
+  const lab = colourLabels(an, ed.merge, o.speck), { w, h } = an, N = w * h, b = r.bounds;
+  const act = activeColours(an, ed);
+  const target = Math.min(1400, Math.max(900, 8 * Math.max(b.width, b.height)));
+  const U = Math.max(1, Math.min(4, target / Math.max(w, h)));
+  const out = [], ov = o.colStyle === 'side' ? (o.colMeet || 0) : 0;
+  act.forEach((c, pos) => {
+    const set = new Uint8Array(an.palette.length + 1);
+    (o.colStyle === 'side' ? [c] : act.slice(pos)).forEach(k => { set[k] = 1; });
+    let L = new Float32Array(N);
+    for (let i = 0; i < N; i++) L[i] = lab[i] >= 0 && set[lab[i]] ? 0 : 255;
+    let W = w, H = h;
+    if (U > 1.01) ({ L, w: W, h: H } = upscale(L, w, h, U));
+    L = gaussBlur(L, W, H, 0.6 * Math.max(1, U));
+    const prep = { L, w: W, h: H, U, ppm: W / b.width, sx: b.width / W, sy: b.height / H, origin: b.topLeft };
+    let cp = null;
+    try { cp = traceField(prep, Object.assign({}, traceOpts, { mode: 'bright', invert: false, thresh: 128, minThick: 0, speck: o.speck, smooth: o.smooth, corners: o.corners })); } catch (e) { cp = null; }
+    if (!cp) return;
+    placeTrace(cp, prep);
+    if (ov && window.paperjsOffset) { try { const g = paperjsOffset.PaperOffset.offset(cp, ov / 2, { join: 'round', insert: false }); if (g) cp = g; } catch (e) { /* keep it touching */ } }
+    out.push({ shape: cp, colour: ed.recol[c] || an.palette[c].hex, name: `Colour ${pos + 1} · ${an.palette[c].name}` });
+  });
+  return out;
+}
+function traceRasterColours(r, o, an, ed) {
+  setMsg('Tracing colours…');
+  setTimeout(() => {
+    let made = [];
+    try { made = traceColourShapes(r, o, an, ed); } catch (e) { made = []; }
+    setMsg('');
+    if (!made.length) return toast('Nothing to trace. Turn on at least one colour, or lower Specks.');
+    const items = made.map(m => {
+      const it = m.shape;
+      if (o.colLayers) applyStyle(it, MODES.cut); else applyStyle(it, { fill: m.colour, stroke: null, sw: 0.1 });
+      it.name = m.name;
+      return it;
+    });
+    if (o.colLayers) {
+      // each colour becomes its own sheet, after any layers already there
+      const had = hasLayers() ? doc.layers.length : 0;
+      if (!had) drawLayer.children.forEach(c => { c.data.layer = 1; });
+      setLayerCount(had + items.length);
+      items.forEach((it, i) => { const L = doc.layers[had + i]; L.color = made[i].colour; L.name = made[i].name; it.data.layer = had + i + 1; drawLayer.addChild(it); });
+      if (!had) doc.layers[0].name = made[0].name + ' (back)';
+      doc.activeLayer = had + items.length;
+    } else {
+      const g = new P.Group({ children: items, insert: false }); g.name = 'Colour trace';
+      r.parent.insertChild(r.index + 1, g);
+    }
+    if (o.remove) r.remove();
+    if (current !== 'select') setTool('select');
+    setSel(o.colLayers ? [] : [drawLayer.children.find(c => c.name === 'Colour trace' && c.children[0] === items[0]) || items[0]]);
+    commit(); if (o.colLayers) { renderPanel(); setStack(true); }
+    const n = items.length, stacked = o.colStyle !== 'side';
+    toast(`Traced ${n} colour${n > 1 ? 's' : ''}${stacked ? ', stacked: Colour 1 is at the bottom and each colour also covers the ones on top of it' : ', side by side'}.`
+      + (o.colLayers ? ' Each colour is on its own layer.' : ' Ungroup to move the colours apart, or use Select same colour.')
+      + (an.checker ? ' The checkerboard background was left out.' : '') + (o.remove ? '' : ' The picture is still underneath.'));
+  }, 30);
+}
 function openTraceDialog(r) {
   if (!(r instanceof P.Raster)) {
     const imgs = drawLayer.children.filter(c => c instanceof P.Raster);
@@ -3764,23 +3988,37 @@ function openTraceDialog(r) {
     <h2>Trace bitmap</h2>
     ${qualityNote(r)}
     ${picQuality(r).level === 'good' ? '' : TRACE_TIPS}
+    <label class="fld"><b>Trace</b><select id="trKind"><option value="one">One colour (black and white)</option><option value="colour" ${o.kind === 'colour' ? 'selected' : ''}>Several colours</option></select></label>
     <div class="grid2">
-      <label class="fld"><b>Preview</b><select id="trView"><option value="outline">Outline on picture</option><option value="bw" ${o.view === 'bw' ? 'selected' : ''}>Black and white</option></select></label>
+      <label class="fld" id="trViewRow"><b>Preview</b><select id="trView"><option value="outline">Outline on picture</option><option value="bw" ${o.view === 'bw' ? 'selected' : ''}>Black and white</option></select></label>
       <label class="fld" title="Where the outline may have sharp corners"><b>Corners</b><select id="trCorners"><option value="sharp" ${o.corners === 'sharp' ? 'selected' : ''}>Sharp (letters, logos)</option><option value="balanced" ${o.corners === 'balanced' ? 'selected' : ''}>Balanced</option><option value="smooth" ${o.corners === 'smooth' ? 'selected' : ''}>Smooth (animals, people)</option></select></label>
     </div>
     <div style="background:repeating-conic-gradient(var(--line) 0 25%, var(--raised) 0 50%) 0 0/14px 14px;border:1px solid var(--line);border-radius:8px;display:grid;place-items:center;padding:6px"><canvas id="trPrev" style="max-width:100%;max-height:260px;image-rendering:auto"></canvas></div>
     <p class="note" id="trPts" style="text-align:center;min-height:1.2em"></p>
     <p class="note" id="trBgWarn" style="display:none;background:#fff3e0;border:1px solid #ff8a00;border-radius:8px;padding:6px 8px">⚠ Most of the picture counts as ink, so it would trace the <b>background</b>. <span id="trBgWhy"></span> <button class="sbtn" id="trBgFix" type="button"></button></p>
+    <div id="trColBox" style="display:none">
+      <div class="grid2">
+        <label class="fld"><b>Colours</b><input id="trColN" type="range" min="2" max="8" value="${o.colN || 4}"><i id="trColNV">${o.colN || 4}</i></label>
+        <label class="fld"><b>Pieces</b><select id="trColStyle"><option value="stack">Stacked (layered vinyl, layer art)</option><option value="side" ${o.colStyle === 'side' ? 'selected' : ''}>Side by side (engrave, inlay, embroidery)</option></select></label>
+      </div>
+      <label class="fld" id="trColMeetRow"><b>Edges</b><select id="trColMeet">${MEET.map(([t, v]) => `<option value="${v}" ${+o.colMeet === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <div id="trSw" style="margin-top:6px"></div>
+      <p class="note">Click a colour square to change the colour. Untick a colour to leave it out (the background starts unticked). Use "Same as" when two colours should be one.</p>
+      <label class="chk"><input type="checkbox" id="trColLayers" ${o.colLayers ? 'checked' : ''}> Put each colour on its own layer (multi-layer art: red cut lines, one sheet per colour)</label>
+    </div>
+    <div id="trOneA">
     <label class="fld"><b>Trace by</b><select id="trMode"><option value="bright">Brightness (dark parts)</option><option value="alpha" ${o.mode === 'alpha' ? 'selected' : ''}>Transparency (cut-out PNG shape)</option></select></label>
     <div class="grid2" id="trBrightRow">
       <label class="fld" style="grid-column: span 2"><b>Cutoff</b><input id="trThresh" type="range" min="10" max="245" value="${o.thresh}"><i id="trVal">${o.thresh}</i></label>
       <button class="sbtn" id="trAuto" type="button">Auto cutoff</button>
       <label class="chk"><input type="checkbox" id="trInv" ${o.invert ? 'checked' : ''}> Invert</label>
     </div>
+    </div>
     <div class="grid2">
       <label class="fld"><b>Specks</b><input id="trSpeck" type="range" min="0" max="80" value="${o.speck}"><i id="trSpeckV">${o.speck}</i></label>
       <label class="fld"><b>Smooth</b><input id="trSmooth" type="range" min="0.5" max="6" step="0.5" value="${o.smooth}"><i id="trSmoothV">${o.smooth}</i></label>
     </div>
+    <div id="trOneB">
     <label class="fld" title="Thin lines are made at least this thick, so they cut cleanly and their outlines do not cross. 0 = off."><b>Minimum thickness</b><input id="trMin" type="text" data-num autocomplete="off" spellcheck="false" min="0" step="any" value="${fmt(o.minThick)}"><i>${doc.unit}</i></label>
     <p class="note">Thin lines grow to at least this thickness, so they cut cleanly and their outlines do not cross. 0 = off. Try ${fmt(0.8)} ${doc.unit} for vinyl, ${fmt(0.3)} ${doc.unit} for laser.</p>
     <label class="fld" title="A drawing made of lines (or a photo of a cut pattern) has ink with some thickness. Both edges traces each side of the ink, so every line comes out twice. One line traces down the middle."><b>Lines</b><select id="trLines"><option value="outline">Both edges of the ink (filled shapes)</option><option value="center" ${o.lines === 'center' ? 'selected' : ''}>One line down the middle (line drawings, photos of cut patterns)</option></select></label>
@@ -3788,8 +4026,9 @@ function openTraceDialog(r) {
       <option value="engrave" ${o.output === 'engrave' ? 'selected' : ''}>Black fill (engrave, vinyl)</option>
       <option value="cut" ${o.output === 'cut' ? 'selected' : ''}>Red outline (cut)</option>
       <option value="score" ${o.output === 'score' ? 'selected' : ''}>Blue outline (score)</option></select></label>
+    </div>
     <label class="chk"><input type="checkbox" id="trRemove" ${o.remove ? 'checked' : ''}> Delete the picture after tracing</label>
-    <label class="fld"><b>Method</b><select id="trMethod"><option value="smooth">Smooth curves (recommended)</option><option value="classic" ${o.method === 'classic' ? 'selected' : ''}>Old method</option></select></label>
+    <label class="fld" id="trMethodRow"><b>Method</b><select id="trMethod"><option value="smooth">Smooth curves (recommended)</option><option value="classic" ${o.method === 'classic' ? 'selected' : ''}>Old method</option></select></label>
     <div class="acts"><button class="btn" data-close>Cancel</button><button class="btn primary" id="trGo">Trace</button></div>`);
   const cv = $('#trPrev', d);
   const ctx = cv.getContext('2d');
@@ -3798,13 +4037,57 @@ function openTraceDialog(r) {
     o.speck = +$('#trSpeck', d).value; o.smooth = +$('#trSmooth', d).value; o.output = $('#trOut', d).value; o.remove = $('#trRemove', d).checked;
     o.minThick = Math.max(0, parseU($('#trMin', d).value) || 0);
     o.method = $('#trMethod', d).value; o.corners = $('#trCorners', d).value; o.view = $('#trView', d).value; o.lines = $('#trLines', d).value;
+    o.kind = $('#trKind', d).value; o.colN = +$('#trColN', d).value; o.colStyle = $('#trColStyle', d).value; o.colMeet = +$('#trColMeet', d).value; o.colLayers = $('#trColLayers', d).checked;
   };
   // the new method previews from the same cleaned-up picture it traces (at a smaller size)
   let prepS = null, prepKey = '', timer = 0;
   const getPrep = () => { const k = o.mode + o.invert; if (k !== prepKey) { prepS = prepPicture(r, o, 700); prepKey = k; } return prepS; };
   const img = r.image || r.canvas;
+  // Several colours: the colours found, and the student's changes (left out, merged, recoloured)
+  let an = null, anKey = '', ed = null, swKey = '';
+  const getAn = () => {
+    const k = r.id + ':' + o.colN;
+    if (k !== anKey) { an = colourAnalyse(r, o.colN); anKey = k; ed = { off: new Set(an && an.bg >= 0 && an.palette.length > 2 ? [an.bg] : []), merge: {}, recol: {} }; swKey = ''; }
+    return an;
+  };
+  const swatches = () => {
+    const box = $('#trSw', d), stacked = o.colStyle !== 'side', n = an.palette.length;
+    box.innerHTML = an.palette.map((p, c) => {
+      const merged = ed.merge[c] != null && ed.merge[c] !== c, off = ed.off.has(c);
+      return `<div class="swrow ${off ? 'off' : ''} ${merged ? 'merged' : ''}">
+        <input type="checkbox" data-sw-on="${c}" ${off || merged ? '' : 'checked'} ${merged ? 'disabled' : ''} title="Use this colour">
+        <input type="color" data-sw-col="${c}" value="${ed.recol[c] || p.hex}" title="Change this colour">
+        <span>Colour ${c + 1} · ${p.name} · ${Math.max(1, Math.round(p.share * 100))}%${c === an.bg ? ' (background)' : ''}${stacked && c === 0 ? ' · bottom' : ''}${stacked && c === n - 1 ? ' · top' : ''}</span>
+        <select data-sw-merge="${c}" title="Join this colour to another"><option value="-1">Own colour</option>${an.palette.map((q, k) => k === c ? '' : `<option value="${k}" ${ed.merge[c] === k ? 'selected' : ''}>Same as colour ${k + 1}</option>`).join('')}</select>
+      </div>`;
+    }).join('');
+  };
+  const drawColour = () => {
+    $('#trColNV', d).textContent = o.colN;
+    $('#trColMeetRow', d).style.display = o.colStyle === 'side' ? '' : 'none';
+    if (!getAn()) { $('#trPts', d).textContent = 'This picture cannot be read.'; return; }
+    const k = anKey + JSON.stringify([...ed.off]) + JSON.stringify(ed.merge) + o.colStyle;
+    if (k !== swKey) { swatches(); swKey = k; }
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      // the preview shows the picture in its few colours; left-out colours show the checkerboard
+      const lab = colourLabels(an, ed.merge, o.speck), W = an.w, H = an.h;
+      if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+      const id = ctx.createImageData(W, H), D = id.data;
+      const rgb = an.palette.map((p, c) => { const hx = ed.recol[c] || p.hex; return [parseInt(hx.slice(1, 3), 16), parseInt(hx.slice(3, 5), 16), parseInt(hx.slice(5, 7), 16)]; });
+      const used = new Set(activeColours(an, ed));
+      for (let i = 0; i < lab.length; i++) { const l = lab[i]; if (l < 0 || !used.has(l)) continue; const c = rgb[l]; D[4 * i] = c[0]; D[4 * i + 1] = c[1]; D[4 * i + 2] = c[2]; D[4 * i + 3] = 255; }
+      ctx.putImageData(id, 0, 0);
+      const n = used.size;
+      $('#trPts', d).textContent = `${n} colour${n === 1 ? '' : 's'} to trace${an.checker ? ' · checkerboard background removed' : ''}`;
+    }, 120);
+  };
   const draw = () => {
     read();
+    const colour = o.kind === 'colour';
+    $('#trColBox', d).style.display = colour ? '' : 'none';
+    ['#trOneA', '#trOneB', '#trViewRow', '#trMethodRow'].forEach(s => { $(s, d).style.display = colour ? 'none' : ''; });
+    if (colour) { $('#trCorners', d).disabled = false; return drawColour(); }
     const smooth = o.method !== 'classic';
     $('#trVal', d).textContent = o.thresh; $('#trSmoothV', d).textContent = o.smooth;
     $('#trSpeckV', d).textContent = smooth ? `${fmt(o.speck * 0.03)} ${doc.unit}` : o.speck;
@@ -3846,12 +4129,24 @@ function openTraceDialog(r) {
       if (pr && $('#trPts', d)) $('#trPts', d).textContent = `${cp.children ? cp.children.length : 1} ${o.lines === 'center' ? 'line' : 'outline'}${cp.children && cp.children.length !== 1 ? 's' : ''}${pr.checker ? ' · checkerboard background removed' : ''}`;
     }, 140);
   };
+  const swEvent = e => {
+    const t = e.target, ds = t.dataset;
+    if (!an || !ed) return;
+    if (ds.swOn != null) { const c = +ds.swOn; if (t.checked) ed.off.delete(c); else ed.off.add(c); }
+    else if (ds.swCol != null) ed.recol[+ds.swCol] = t.value;
+    else if (ds.swMerge != null) { const c = +ds.swMerge, v = +t.value; if (v < 0) delete ed.merge[c]; else { ed.merge[c] = v; Object.keys(ed.merge).forEach(k => { if (ed.merge[k] === c) ed.merge[k] = v; }); } }
+  };
+  d.addEventListener('input', swEvent, true); d.addEventListener('change', swEvent, true);
   d.addEventListener('input', draw); d.addEventListener('change', draw);
   $('#trAuto', d).onclick = () => { read(); const pr = o.method !== 'classic' ? getPrep() : null; let t = pr ? otsuOf(pr.L) : autoThreshold(small); if (pr && o.invert) t = 255 - t; $('#trThresh', d).value = t; draw(); };
   $('#trBgFix', d).onclick = () => { if ($('#trInv', d).checked) $('#trInv', d).checked = false; $('#trAuto', d).onclick(); };
   // a new picture: the cutoff comes from the same cleaned-up picture the smooth method traces
   draw();
-  $('#trGo', d).onclick = () => { read(); closeModal(); traceRaster(r, o); };
+  $('#trGo', d).onclick = () => {
+    read();
+    if (o.kind === 'colour') { if (!getAn()) return toast(PROTECTED); const a = an, e = ed; closeModal(); return traceRasterColours(r, o, a, e); }
+    closeModal(); traceRaster(r, o);
+  };
 }
 const traceOpts = { mode: 'bright', thresh: null, invert: false, speck: 8, smooth: 1, minThick: 0, output: 'engrave', remove: false, lines: 'outline', method: 'smooth', corners: 'balanced', view: 'outline' };
 // Black pixels of a black-and-white ImageData -> one compound path in pixel units.
@@ -6064,7 +6359,7 @@ function growToMiddle(m, region) {
 }
 // The parts of `it` that stop a fill, as one filled shape in sheet coordinates: its filled area, plus a hair-thin
 // band along its outline (so a fill reaches the middle of a cut line, and runs around dead-end lines).
-function wallShape(it) {
+function wallShape(it, clip) {
   const m = it.parent && it.parent !== drawLayer ? it.parent.globalMatrix : null;
   const parts = [];
   const closed = subPaths(it).filter(p => p.closed);
@@ -6075,29 +6370,52 @@ function wallShape(it) {
   if ((it.hasStroke() || !it.hasFill()) && window.paperjsOffset) {
     for (const p of subPaths(it)) {
       const c = p.clone({ insert: false }); if (m) c.transform(m);
+      if (clip && !c.bounds.intersects(clip)) continue; // far from the area: cannot change it
       try { const s = paperjsOffset.PaperOffset.offsetStroke(c, 0.01, { cap: 'butt', join: 'miter', insert: false }); if (s) parts.push(s); } catch (e) { /* skip this outline */ }
     }
   }
   if (!parts.length) return null;
-  return parts.reduce((a, b) => a.unite(b, { insert: false }));
+  return uniteAll(parts);
 }
+// Unites many shapes in pairs, then pairs of pairs: far faster than adding them one at a time to an ever-growing
+// shape (that made busy traced drawings take minutes)
+function uniteAll(list) {
+  let a = list.slice();
+  while (a.length > 1) {
+    const next = [];
+    for (let i = 0; i < a.length; i += 2) next.push(i + 1 < a.length ? a[i].unite(a[i + 1], { insert: false }) : a[i]);
+    a = next;
+  }
+  return a[0];
+}
+// Exact fills give up above this many points near the click; the pixel fill takes over (it is fast at any size)
+const EXACT_MAX_PTS = 3000;
 // Exact fill: works out the area around `pt` from the shapes themselves, so the fill's outline is made from their
 // own points. Returns { face } or { err: 'none' | 'online' | 'open' | 'failed' }.
-function exactFace(pt) {
-  const items = leafItems(drawLayer).filter(it => it.visible && isPathItem(it) && !isFillShape(it));
+// `clip` (optional): the area found by the quick pixel fill, so only the lines near it are worked out.
+function exactFace(pt, clip) {
+  const items = leafItems(drawLayer).filter(it => it.visible && isPathItem(it) && !isFillShape(it) && (!clip || it.bounds.intersects(clip)));
   if (!items.length) return { err: 'none' };
+  // count the points near the area: too many and the exact method would freeze the page
+  let pts = 0;
+  for (const it of items) for (const sp of subPaths(it)) if (!clip || sp.bounds.intersects(clip)) pts += sp.segments.length;
+  const quick = loopFace(pt, items, clip);
+  if (quick) return quick;
+  if (pts > EXACT_MAX_PTS) return { err: 'busy' };
   try {
-    const walls = items.map(wallShape).filter(Boolean);
+    const walls = items.map(it => wallShape(it, clip)).filter(Boolean);
     if (!walls.length) return { err: 'none' };
-    const ink = walls.reduce((a, b) => a.unite(b, { insert: false }));
+    const ink = uniteAll(walls);
     if (ink.contains(pt)) return { err: 'online' };
-    const big = new P.Path.Rectangle({ rectangle: ink.bounds.expand(10), insert: false }), bigArea = Math.abs(big.area);
+    const big = new P.Path.Rectangle({ rectangle: clip || ink.bounds.expand(10), insert: false }), bigArea = Math.abs(big.area);
     const free = big.subtract(ink, { insert: false });
     const loops = subPaths(free).filter(p => p.closed).map(p => p.clone({ insert: false }));
     const size = p => Math.abs(p.area);
     const around = loops.filter(l => l.contains(pt)).sort((a, b) => size(a) - size(b));
     const outer = around[0];
     if (!outer || size(outer) > bigArea * 0.999) return { err: 'open' };
+    // reaching the edge of the clip means the lines do not close it off exactly (the pixel fill bridged a hairline gap)
+    if (clip) { const ob = outer.bounds, cb = big.bounds, e = 1e-3; if (ob.left <= cb.left + e || ob.top <= cb.top + e || ob.right >= cb.right - e || ob.bottom >= cb.bottom - e) return { err: 'open' }; }
     // islands directly inside the area (not ones inside an island) become its holes
     const inside = loops.filter(l => l !== outer && size(l) < size(outer) && outer.contains(l.interiorPoint));
     const holes = inside.filter(l => !inside.some(o => o !== l && size(o) > size(l) && o.contains(l.interiorPoint)));
@@ -6108,6 +6426,44 @@ function exactFace(pt) {
     }
     return { face };
   } catch (e) { return { err: 'failed' }; }
+}
+// Quick exact fill for the usual case, a traced picture or drawn shapes: every line near the click is a closed
+// outline and no two of them cross. Then the area is simply the smallest outline around the click, minus the outlines
+// directly inside it, with no shape maths at all. Returns null when that does not apply (the slower method takes over).
+function loopFace(pt, items, clip) {
+  if (items.some(it => it.hasFill())) return null;
+  const loops = [];
+  for (const it of items) {
+    const m = it.parent && it.parent !== drawLayer ? it.parent.globalMatrix : null;
+    for (const sp of subPaths(it)) {
+      if (clip && !sp.bounds.intersects(clip)) continue;
+      if (!sp.closed || sp.segments.length < 2) return null;
+      const c = sp.clone({ insert: false }); if (m) c.transform(m);
+      loops.push({ p: c, b: c.bounds, a: Math.abs(c.area) });
+    }
+  }
+  if (!loops.length) return null;
+  // any two outlines that cross or touch: not this simple case
+  for (let i = 0; i < loops.length; i++) for (let j = i + 1; j < loops.length; j++) {
+    if (!loops[i].b.intersects(loops[j].b)) continue;
+    if (loops[i].p.getIntersections(loops[j].p).length) return null;
+  }
+  const around = loops.filter(l => l.b.contains(pt) && l.p.contains(pt)).sort((x, y) => x.a - y.a);
+  const outer = around[0];
+  if (!outer) return null;
+  // reaching the edge of the clip: the area is not closed by these outlines alone
+  if (clip && !clip.contains(outer.b)) return null;
+  const inOuter = loops.filter(l => l !== outer && l.a < outer.a && outer.b.contains(l.b) && outer.p.contains(l.p.firstSegment.point));
+  const holes = inOuter.filter(l => !inOuter.some(o => o !== l && o.a > l.a && o.b.contains(l.b) && o.p.contains(l.p.firstSegment.point)));
+  let face = outer.p;
+  if (holes.length) {
+    face = new P.CompoundPath({ children: [outer.p, ...holes.map(h => h.p)], insert: false });
+    face.fillRule = 'evenodd'; try { face.reorient(false, true); face.fillRule = 'nonzero'; } catch (e) { /* evenodd still right */ }
+  }
+  if (fillOpts.grow && window.paperjsOffset) {
+    try { const g = paperjsOffset.PaperOffset.offset(face, fillOpts.grow, { join: 'round', insert: false }); if (g) face = g; } catch (e) { /* keep the exact fill */ }
+  }
+  return { face };
 }
 function placeFill(cp, add, msg) {
   applyStyle(cp, fillStyle());
@@ -6124,15 +6480,8 @@ function placeFill(cp, add, msg) {
 }
 function fillAt(pt, add) {
   let note = '';
-  if (fillOpts.stop !== 'middle') {
-    const r = exactFace(pt);
-    if (r.face) return placeFill(r.face, add);
-    if (r.err === 'none') return toast('Draw some outlines first, then click inside an area they close off.');
-    if (r.err === 'online') return toast('That spot is on a line. Click in the space between lines.');
-    // not quite closed (or too tangled to work out exactly): the pixel fill below closes hairline gaps
-    note = 'The lines here do not quite meet, so this fill was traced instead and may be slightly rounded. ';
-  }
-  if (!window.ImageTracer) return toast('Fill tool did not load. Check the connection and reload.');
+  const exact = fillOpts.stop !== 'middle';
+  if (!window.ImageTracer && !exact) return toast('Fill tool did not load. Check the connection and reload.');
   const ink = fillOpts.stop === 'middle';
   const content = leafItems(drawLayer).filter(it => it.visible && isPathItem(it) && !(ink && isFillShape(it)));
   if (!content.length) return toast('Draw some outlines first, then click inside an area they close off.');
@@ -6141,7 +6490,7 @@ function fillAt(pt, add) {
   area = area.expand(2);
   if (!area.contains(pt)) return toast('Click inside an area that is closed off by lines.');
   const onLine = ink ? 'That spot is on a black line. Click in a white area.' : 'That spot is on a line. Click in the space between lines.';
-  // Pass 1: whole drawing, coarse, to find the area and check that it is closed.
+  // Pass 1: whole drawing, coarse and fast, to find the area and check that it is closed.
   const s1 = Math.min(12, FILL_MAX_PX / Math.max(area.width, area.height));
   const m1 = wallMask(area, s1, ink);
   const f1 = flood(m1, Math.floor((pt.x - area.x) * s1), Math.floor((pt.y - area.y) * s1), false);
@@ -6149,6 +6498,17 @@ function fillAt(pt, add) {
   if (f1 === null) return toast('This area is not closed: the fill would leak out. Close the gap or join the lines.');
   let x0 = m1.w, y0 = m1.h, x1 = 0, y1 = 0;
   for (let y = 0; y < m1.h; y++) for (let x = 0; x < m1.w; x++) if (f1[y * m1.w + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (exact) {
+    // the exact fill only needs the lines around this area
+    const clip = new P.Rectangle(area.x + x0 / s1, area.y + y0 / s1, (x1 - x0 + 1) / s1, (y1 - y0 + 1) / s1).expand(2 * (4 / s1 + 1));
+    const r = exactFace(pt, clip);
+    if (r.face) return placeFill(r.face, add);
+    if (r.err === 'online') return toast('That spot is on a line. Click in the space between lines.');
+    if (!window.ImageTracer) return toast('Fill tool did not load. Check the connection and reload.');
+    // not quite closed, or too many points to work out quickly: the pixel fill below takes over
+    note = r.err === 'busy' ? 'This area has a lot of crossing lines around it, so the fill was traced from pixels to keep it quick and may be slightly rounded. '
+      : 'The lines here do not quite meet, so this fill was traced instead and may be slightly rounded. ';
+  }
   // Pass 2: just that area (plus room to reach across the lines), finer, for a smooth edge.
   let box = new P.Rectangle(area.x + (x0 - 3) / s1, area.y + (y0 - 3) / s1, (x1 - x0 + 7) / s1, (y1 - y0 + 7) / s1);
   if (ink) box = box.expand(2 * (fillOpts.maxLine + Math.max(0, fillOpts.overlap) + 1));
@@ -6174,7 +6534,7 @@ function fillAt(pt, add) {
   if (!ink && fillOpts.grow && window.paperjsOffset) {
     try { const g = paperjsOffset.PaperOffset.offset(cp, fillOpts.grow, { join: 'round', insert: false }); if (g) cp = g; } catch (e) { /* keep the ungrown fill */ }
   }
-  placeFill(cp, add, note ? note + 'Close the gap for an exact fill.' : '');
+  placeFill(cp, add, note ? note + (/crossing/.test(note) ? 'Fill smaller areas for an exact edge.' : 'Close the gap for an exact fill.') : '');
 }
 // 0/1 mask -> compound path in mm, given the mask's scale (px/mm) and top-left corner.
 function traceMask(mask, w, h, scale, origin) {
@@ -7052,7 +7412,7 @@ function showPrivacy() {
     <p>Your work, and the assignment name and initials you type when saving, are kept only in this browser's storage on this device. Files you save or export go to your device's Downloads folder (or wherever you choose).</p>
     <div class="acts"><button class="btn primary" data-close>Got it</button></div>`);
 }
-const APP_VERSION = '1.28';
+const APP_VERSION = '1.30';
 async function showAbout() {
   const d = modal(`<div class="about-top">
       <svg viewBox="0 0 24 24" style="color:var(--accent);width:56px;height:56px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round"><path d="M4 20L14.5 9.5"/><path d="M12 4l8 8-3 3-8-8z"/><circle cx="4" cy="20" r="1.5"/><path d="M3 4h5M3 4v5"/></svg>
@@ -7321,7 +7681,7 @@ function allShown(fn) {
   };
 }
 buildSVG = allShown(buildSVG); buildDXF = allShown(buildDXF); buildPDF = allShown(buildPDF);
-window.kerf = { P, drawLayer, doc, brushShape, bridgeW, buildSVG, buildDXF, buildPDF, pdfOpts, importSVGText, undo, redo, setSel, bool, offsetSel, breakApart, setTool, traceRaster, traceOpts, binarize, fillAt, fillOpts, removeThinLines, exactFace, selectSameColour, groupByColour, unionByColour, nestParts, openNestDialog, jointAt, get jointOpts() { initJointOpts(); return jointOpts; }, checkDesign, openCheckDialog, openSimplifyDialog, simplifyPath, cropRaster, levelsRaster, openCropDialog, openLevelsDialog, importImageURL, makeBox, boxPanel, get sel() { return sel; }, get hist() { return [hIdx, history.length]; } };
+window.kerf = { colourAnalyse, colourLabels, traceColourShapes, traceRasterColours, openTraceDialog, P, drawLayer, doc, brushShape, bridgeW, buildSVG, buildDXF, buildPDF, pdfOpts, importSVGText, undo, redo, setSel, bool, offsetSel, breakApart, setTool, traceRaster, traceOpts, binarize, fillAt, fillOpts, removeThinLines, exactFace, selectSameColour, groupByColour, unionByColour, nestParts, openNestDialog, jointAt, get jointOpts() { initJointOpts(); return jointOpts; }, checkDesign, openCheckDialog, openSimplifyDialog, simplifyPath, cropRaster, levelsRaster, openCropDialog, openLevelsDialog, importImageURL, makeBox, boxPanel, get sel() { return sel; }, get hist() { return [hIdx, history.length]; } };
 })();
 </script>
 
